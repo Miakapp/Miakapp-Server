@@ -23,7 +23,13 @@ import (
 type verifier struct{}
 
 func (verifier) Verify(_ context.Context, request auth.Request) (auth.Identity, error) {
-	switch request.Token {
+	if strings.HasPrefix(request.Token, "resident.proof.") {
+    id := strings.TrimPrefix(request.Token, "resident.proof.")
+    if id == "owner" || id == "guest" || id == "outsider" {
+      return auth.Identity{Role: auth.RoleUser, HomeID: "integration-home", ID: id, VerifiedEmail: id+"@example.test", ExpiresAt: time.Now().Add(30*time.Second), Scopes: map[string]struct{}{"relay:user": {}}}, nil
+    }
+  }
+  switch request.Token {
 	case "integration-coordinator-token":
 		return auth.Identity{
 			Role:            auth.RoleCoordinator,
@@ -74,7 +80,7 @@ func main() {
 	origin := "https://" + server.Listener.Addr().String()
 	cfg := config.Default()
 	cfg.ListenAddress = ":0"
-	cfg.AllowedOrigins = map[string]struct{}{origin: {}}
+	cfg.AllowedOrigins = map[string]struct{}{origin: {}, "https://127.0.0.1:4191": {}}
 	cfg.Handshake = 2 * time.Second
 	cfg.WriteTimeout = 2 * time.Second
 	cfg.PingInterval = time.Minute
