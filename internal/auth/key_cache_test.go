@@ -298,3 +298,96 @@ func TestPublicKeyFetchRejectsRedirects(t *testing.T) {
 		t.Fatal("redirect destination was contacted")
 	}
 }
+
+func TestKeyCacheBoundsAHungFetchAndRecovers(t *testing.T) {
+	var fetches atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if fetches.Add(1) == 1 {
+			// Never answer the first fetch, like a control plane whose
+			// network silently drops packets.
+			<-request.Context().Done()
+			return
+		}
+		response.Header().Set("Cache-Control", "public, max-age=60, must-revalidate")
+		response.Header().Set("ETag", `"v1"`)
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = response.Write([]byte(validJWKSBody()))
+	}))
+	t.Cleanup(server.Close)
+	clock := &lockedClock{now: time.Unix(1_788_211_200, 0)}
+	const timeout = 200 * time.Millisecond
+	cache := newKeyCache(keySource{
+		url: server.URL, client: server.Client(), timeout: timeout,
+	}, clock.read)
+
+	const callers = 8
+	results := make(chan error, callers)
+	started := time.Now()
+	for range callers {
+		go func() {
+			_, err := cache.current(context.Background())
+			results <- err
+		}()
+	}
+	for range callers {
+		select {
+		case err := <-results:
+			if err == nil {
+				t.Fatal("a hung public-key fetch unexpectedly succeeded")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("verification stayed blocked behind a hung public-key fetch")
+		}
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("hung fetch released callers after %s, want about %s", elapsed, timeout)
+	}
+
+	clock.advance(failedFetchRetryDelay)
+	keys, err := cache.current(context.Background())
+	if err != nil || len(keys) != 1 || keys[0].KID != "key-1" {
+		t.Fatalf("cache did not recover after the hung fetch: %#v, %v", keys, err)
+	}
+	if got := fetches.Load(); got != 2 {
+		t.Fatalf("fetches = %d, want 2", got)
+	}
+}
+
+func TestKeyCacheSharedFetchSurvivesFirstCallerCancellation(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	server := httptest.NewTLSServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
+		startOnce.Do(func() { close(started) })
+		<-release
+		response.Header().Set("Cache-Control", "public, max-age=60, must-revalidate")
+		response.Header().Set("ETag", `"v1"`)
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = response.Write([]byte(validJWKSBody()))
+	}))
+	t.Cleanup(server.Close)
+	clock := &lockedClock{now: time.Unix(1_788_211_200, 0)}
+	cache := newKeyCache(keySource{url: server.URL, client: server.Client()}, clock.read)
+
+	firstContext, cancelFirst := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() {
+		_, err := cache.current(firstContext)
+		first <- err
+	}()
+	<-started
+	second := make(chan error, 1)
+	go func() {
+		_, err := cache.current(context.Background())
+		second <- err
+	}()
+	cancelFirst()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	if err := <-second; err != nil {
+		t.Fatalf("waiting caller failed because the first caller left: %v", err)
+	}
+	if err := <-first; err != nil {
+		t.Fatalf("first caller fetch was cancelled: %v", err)
+	}
+}
