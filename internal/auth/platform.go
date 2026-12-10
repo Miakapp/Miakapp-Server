@@ -27,6 +27,7 @@ type PlatformVerifier struct {
 func NewPlatformVerifier(config PlatformConfig) (*PlatformVerifier, error) {
 	client := &http.Client{
 		Transport: http.DefaultTransport,
+		Timeout:   keyFetchTimeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

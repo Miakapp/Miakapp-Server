@@ -24,6 +24,10 @@ const (
 	maximumPublicKeys       = 16
 	unknownKIDRefreshDelay  = 10 * time.Second
 	failedFetchRetryDelay   = time.Second
+	// keyFetchTimeout bounds one public-key fetch, including the response
+	// body. Every concurrent verification waits on the in-flight fetch, so an
+	// endpoint that never answers must not hold the single flight forever.
+	keyFetchTimeout = 10 * time.Second
 )
 
 type keyFetchResult struct {
@@ -34,8 +38,16 @@ type keyFetchResult struct {
 }
 
 type keySource struct {
-	url    string
-	client *http.Client
+	url     string
+	client  *http.Client
+	timeout time.Duration
+}
+
+func (source keySource) fetchTimeout() time.Duration {
+	if source.timeout > 0 {
+		return source.timeout
+	}
+	return keyFetchTimeout
 }
 
 type keyCache struct {
@@ -137,7 +149,14 @@ func (cache *keyCache) load(ctx context.Context, force bool) ([]controlplane.Pub
 		etag := cache.etag
 		cache.mu.Unlock()
 
-		result, err := cache.source.fetch(ctx, etag)
+		// The fetch is shared by every waiting verification: detach it from
+		// the first caller's cancellation and bound it on its own.
+		fetchContext, cancelFetch := context.WithTimeout(
+			context.WithoutCancel(ctx),
+			cache.source.fetchTimeout(),
+		)
+		result, err := cache.source.fetch(fetchContext, etag)
+		cancelFetch()
 
 		cache.mu.Lock()
 		if err == nil {

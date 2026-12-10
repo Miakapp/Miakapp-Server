@@ -27,6 +27,7 @@ func NewPlatformVerifierForIntegration(
 			MinVersion: tls.VersionTLS12,
 			RootCAs:    roots,
 		}},
+		Timeout: keyFetchTimeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
